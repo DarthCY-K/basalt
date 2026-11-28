@@ -181,12 +181,23 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
 // per thread.
 __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
     const int need = m.ctl[2];
+    constexpr int kLd = 4;
     for (int k = blk; k < need; k += nblk) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         for (int a = 0; a < r.n; ++a) {
             const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            const int n16 = r.len[a] / 16;
+            const int step = blockDim.x;
+            int i = threadIdx.x;
+            for (; i + (kLd - 1) * step < n16; i += kLd * step) {
+                uint4 v[kLd];
+#pragma unroll
+                for (int u = 0; u < kLd; ++u) v[u] = __ldcv(src + i + u * step);
+#pragma unroll
+                for (int u = 0; u < kLd; ++u) dst[i + u * step] = v[u];
+            }
+            for (; i < n16; i += step) dst[i] = __ldcv(src + i);
         }
     }
 }
