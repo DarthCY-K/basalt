@@ -1,5 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -245,6 +247,26 @@ int resident_plan(Context& context) {
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
         auto& pool = pool_store.emplace(plan.pool_workers, affinity);
+        if (!o.no_pool) {
+            auto l3 = basalt::platform::cpu_l3_groups();
+            if (l3.size() >= 2) {
+                const auto phys = basalt::kernels::cpu::physical_cores(false, basalt::kernels::cpu::PoolAffinity::All);
+                std::vector<std::vector<int>> filtered;
+                bool phys_ok = !phys.empty();
+                for (const auto& grp : l3) {
+                    std::vector<int> fg;
+                    for (int c : grp) {
+                        if (std::find(phys.begin(), phys.end(), c) != phys.end()) fg.push_back(c);
+                    }
+                    if (fg.empty()) { phys_ok = false; break; }
+                    filtered.push_back(std::move(fg));
+                }
+                auto& chosen = phys_ok ? filtered : l3;
+                if (pool.split_by_groups(chosen)) {
+                    basalt::log::info("basalt generate", "expert pool: split into %zu L3 groups (physical cores)", chosen.size());
+                }
+            }
+        }
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
