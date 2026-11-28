@@ -373,9 +373,26 @@ void QfnRuntime::xq_settle() {
     xq_unsettled = false;
 }
 
+bool QfnRuntime::xq_try_settle() {
+    if (!xq_unsettled) return true;
+    const cudaError_t q = cudaEventQuery(adapt_ev);
+    if (q == cudaErrorNotReady) return false;
+    if (q != cudaSuccess) {
+        (void) sync_event(adapt_ev, "adaptive settle sync");
+        return false;
+    }
+    for (const auto& [l, e] : xq_spare_released) src.spare_release(l, e);
+    xq_spare_released.clear();
+    for (const auto& [l, e] : xq_released) srcp->release(l, e);
+    xq_released.clear();
+    res_upload();
+    xq_unsettled = false;
+    return true;
+}
+
 // `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
 bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
-    xq_settle();
+    if (!xq_try_settle()) return true;
     std::vector<Swap> swaps;
     if (ranked != nullptr) swaps.swap(*ranked);
     else rank_swaps(swaps, xq_across);
@@ -481,7 +498,15 @@ bool QfnRuntime::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
-    if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
+    if (!nowait) {
+        if (!wait && xq_stage == 1) {
+            const cudaError_t q = cudaEventQuery(adapt_ev);
+            if (q == cudaErrorNotReady) return true;
+            if (q != cudaSuccess && !sync_event(adapt_ev, "adaptive advance sync")) return false;
+        } else if (!sync_event(adapt_ev, "adaptive advance sync")) {
+            return false;
+        }
+    }
     if (xq_stage == 1) {
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];
