@@ -20,9 +20,13 @@ struct CpuWarm {
     std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
                               ///< and value i + 16 in its high nibble, each the code plus 8
     std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
+    static constexpr int kWarmTop = 2;
+    struct WarmSpan { const uint8_t* p; uint32_t n; };
+    struct alignas(64) WarmNext { std::atomic<int> idx{0}; };
     int n_expert = 0, n_embd = 0, k = 0;
     size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
     ExpertSource* src = nullptr;
+    basalt::kernels::cpu::ExpertPool* pool = nullptr;
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
@@ -30,7 +34,11 @@ struct CpuWarm {
     std::vector<float> logits;                        ///< [kVerifyMaxT][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
-    const uint8_t* blob = nullptr;                    ///< the expert to read, or null
+    const uint8_t* blobs[kWarmTop] = {};              ///< top predicted CPU-miss blobs
+    int n_blobs = 0;
+    bool use_groups = false;
+    std::vector<WarmSpan> group_spans[basalt::kernels::cpu::ExpertPool::kMaxGroups];
+    WarmNext group_next[basalt::kernels::cpu::ExpertPool::kMaxGroups];
     std::atomic<uint64_t> sink{0};
 };
 
