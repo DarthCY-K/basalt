@@ -706,11 +706,38 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     if (n_groups_ > 0) {
+        const int G = n_groups_;
         for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
             const int nb = (std::min)(kMaxSplitMulti, n - b0);
-            start_split_multi_native(f, jobs + b0, nb);
-            finish_split_multi_native();
+            const auto a = std::chrono::steady_clock::now();
+            double gu_share = 0;
+            split_multi_batch(f, jobs + b0, nb, gu_share);
+            idle_stop();
+            group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
+            group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
+            group_tail_ = (std::max)(1, fused_tail_ / G);
+            for (int e = 0; e < nb; ++e)
+                fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
+            const int per = nb * (group_gu_parts_ + group_d_parts_);
+            const int tasks = G * per;
+            mode_ = 9;
+            njobs_ = tasks;
+            done_.store(0, std::memory_order_relaxed);
+            const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
+            head_.store(pack_head(ep, 0, 0), std::memory_order_relaxed);
+            for (int g = 0; g < G; ++g)
+                ghead_[g].h.store(pack_head(ep, (uint32_t) per, 0), std::memory_order_release);
+            publish();
+            drain(-1, ep);
+            wait_done(tasks);
+            hstate_.store(kIdle, std::memory_order_relaxed);
+            hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+            ms_multi_gu += ms * gu_share;
+            ms_multi_down += ms * (1.0 - gu_share);
         }
+        multi_bytes += (int64_t) n * (int64_t) f.bytes;
+        mode_ = 0;
         return;
     }
     // more distinct experts than buffers: run them in batches
